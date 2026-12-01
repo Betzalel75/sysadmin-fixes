@@ -310,9 +310,12 @@ def main():
         "org.freedesktop.DBus.Properties", "Get",
         GLib.Variant("(ss)", ("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems")),
     )[0]
+    found = False
     for item in items:
         service, separator, suffix = item.partition("/")
         path = "/" + suffix if separator else "/StatusNotifierItem"
+        if "vocalinux" in item.lower():
+            found = True
         try:
             properties = call(
                 service, path, "org.freedesktop.DBus.Properties", "GetAll",
@@ -320,6 +323,7 @@ def main():
             )[0]
             if properties.get("Id") != "vocalinux":
                 continue
+            found = True
             menu = properties["Menu"]
             layouts = call(
                 service, menu, "org.gtk.Menus", "Start",
@@ -339,6 +343,11 @@ def main():
                 call(service, menu, "org.gtk.Menus", "End", GLib.Variant("(au)", ([0],)))
         except GLib.Error:
             continue
+    if found:
+        raise RuntimeError(
+            "VocaLinux ne répond plus (application figée). "
+            "Redémarre-le, puis réessaie."
+        )
     raise RuntimeError("Lance VocaLinux avant d’ouvrir ses paramètres.")
 
 
@@ -459,18 +468,248 @@ La validation de l’entrée principale peut produire une simple indication conc
 
 Le redémarrage complet de la session et une mesure de performances de transcription n’ont pas fait l’objet d’un test formel dans ces étapes.
 
-## 8. Inventaire des fichiers
+## 8. Contournement de la veille (gel après réveil)
+
+### Incident observé
+
+Le 1er décembre 2026, après la mise à jour en 0.18.6, tout fonctionnait au démarrage : une dictée a été transcrite par le GPU à 08:45. Puis :
+
+| Heure | Événement |
+| --- | --- |
+| 10:25 | Mise en veille ; l’écouteur clavier est arrêté |
+| 11:32 | Réveil ; « Reinitializing speech engine after system resume » |
+| ensuite | Plus aucun journal, interface figée |
+
+Symptômes constatés : l’icône restait visible mais ne réagissait plus, le lanceur des paramètres échouait, et le raccourci de dictée ne fonctionnait plus (son redémarrage prévu au réveil n’a jamais eu lieu). Le processus principal tournait en boucle à environ 49 % de CPU et **restait présent même après `SIGKILL`** : il était bloqué dans le noyau, en train de libérer les ressources GPU. Seul un redémarrage de la machine l’a libéré.
+
+Cause probable : au réveil, VocaLinux recharge son modèle whisper.cpp **dans le thread de l’interface**. Avec le moteur CUDA, le contexte GPU devenu invalide (ou une VRAM très sollicitée) a bloqué ce rechargement, gelant toute l’application. La VRAM était alors occupée à environ 4 Go par Ollama en plus des ~800 Mo de VocaLinux, sur 6 Go au total.
+
+### Principe du contournement
+
+Un petit service utilisateur écoute le signal `PrepareForSleep` de logind sur le bus système :
+
+- avant la mise en veille, il arrête le service VocaLinux ;
+- au réveil, il le démarre à froid, après un court délai et avec des tentatives répétées.
+
+L’application ne voit donc jamais le réveil et **ne recharge jamais un contexte GPU périmé**. Elle ne redémarre que si le garde l’a arrêtée lui-même : une instance fermée volontairement reste fermée.
+
+Aucun accès administrateur n’est nécessaire : la politique D-Bus de logind (`/usr/share/dbus-1/system.d/org.freedesktop.login1.conf`) autorise les utilisateurs à recevoir ce signal.
+
+### Script : `suspend-guard.py`
+
+Fichier : `~/.config/vocalinux/suspend-guard.py`.
+
+```python
+#!/usr/bin/python3
+"""Stop VocaLinux before suspend and restart it after resume.
+
+VocaLinux reinitializes its whisper.cpp model on the GTK main thread when the
+system wakes up. With the CUDA engine, that reload froze the whole application
+(tray menu, D-Bus and the keyboard shortcut all stopped responding). Stopping
+the application before sleep and starting it fresh at wake avoids the reload
+entirely.
+
+The guard only restarts VocaLinux when it stopped it itself, so an instance the
+user closed on purpose stays closed.
+"""
+
+import logging
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib
+
+SERVICE = "app-vocalinux@autostart.service"
+RESUME_DELAY_SECONDS = 5
+RETRY_DELAY_SECONDS = 5
+START_ATTEMPTS = 3
+COMMAND_TIMEOUT_SECONDS = 20
+SYSTEMCTL = "/usr/bin/systemctl"
+
+logger = logging.getLogger("vocalinux-suspend-guard")
+stopped_by_guard = False
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [SYSTEMCTL, "--user", *args],
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SECONDS,
+    )
+
+
+def is_active() -> bool:
+    return systemctl("is-active", "--quiet", SERVICE).returncode == 0
+
+
+def stop_app() -> None:
+    global stopped_by_guard
+    if not is_active():
+        logger.info("VocaLinux is not running; nothing to stop")
+        return
+    try:
+        result = systemctl("stop", SERVICE)
+    except subprocess.TimeoutExpired:
+        logger.error("Stopping VocaLinux timed out")
+        return
+    if is_active():
+        logger.error("VocaLinux is still running after stop: %s", result.stderr.strip())
+        return
+    stopped_by_guard = True
+    logger.info("VocaLinux stopped before suspend")
+
+
+def try_start(attempt: int) -> bool:
+    global stopped_by_guard
+    if is_active():
+        logger.info("VocaLinux is already running after resume")
+        stopped_by_guard = False
+        return GLib.SOURCE_REMOVE
+    try:
+        result = systemctl("start", SERVICE)
+    except subprocess.TimeoutExpired:
+        logger.warning("Start attempt %d/%d timed out", attempt, START_ATTEMPTS)
+    else:
+        if is_active():
+            logger.info("VocaLinux restarted after resume (attempt %d)", attempt)
+            stopped_by_guard = False
+            return GLib.SOURCE_REMOVE
+        detail = result.stderr.strip()
+        if detail:
+            logger.warning("Start attempt %d/%d failed: %s", attempt, START_ATTEMPTS, detail)
+        else:
+            logger.warning("Start attempt %d/%d failed", attempt, START_ATTEMPTS)
+    if attempt < START_ATTEMPTS:
+        GLib.timeout_add_seconds(RETRY_DELAY_SECONDS, try_start, attempt + 1)
+    else:
+        logger.error("Could not restart VocaLinux after %d attempts", START_ATTEMPTS)
+    return GLib.SOURCE_REMOVE
+
+
+def schedule_start() -> None:
+    if not stopped_by_guard:
+        logger.info("VocaLinux was not stopped by this guard; leaving it as is")
+        return
+    GLib.timeout_add_seconds(RESUME_DELAY_SECONDS, try_start, 1)
+
+
+def on_prepare_for_sleep(_connection, _sender, _path, _interface, _signal, parameters) -> None:
+    sleeping = bool(parameters.unpack()[0])
+    if sleeping:
+        logger.info("System preparing to suspend")
+        stop_app()
+    else:
+        logger.info("System resumed from suspend")
+        schedule_start()
+
+
+def main() -> int:
+    try:
+        connection = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except GLib.Error as error:
+        logger.error("Cannot reach the system bus: %s", error.message)
+        return 1
+    connection.signal_subscribe(
+        "org.freedesktop.login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        "/org/freedesktop/login1",
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_prepare_for_sleep,
+    )
+    logger.info("Suspend guard ready (service: %s)", SERVICE)
+    GLib.MainLoop().run()
+    return 0
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    sys.exit(main())
+```
+
+Le script utilise le Python système et PyGObject : il n’a pas besoin de l’environnement CUDA.
+
+### Service utilisateur : `vocalinux-suspend-guard.service`
+
+Fichier : `~/.config/vocalinux/vocalinux-suspend-guard.service`.
+
+```ini
+[Unit]
+Description=VocaLinux suspend guard
+Documentation=file:///home/UTILISATEUR/.config/vocalinux/FIX_VOCALINUX.md
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/UTILISATEUR/.config/vocalinux/suspend-guard.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+Après remplacement du chemin générique :
+
+```bash
+install -D -m 644 ~/.config/vocalinux/vocalinux-suspend-guard.service \
+  ~/.config/systemd/user/vocalinux-suspend-guard.service
+
+systemctl --user daemon-reload
+systemctl --user enable --now vocalinux-suspend-guard.service
+```
+
+Le service démarre à chaque ouverture de session et reste actif en arrière-plan (processus minimal).
+
+### Vérification
+
+Après la prochaine mise en veille et le réveil :
+
+```bash
+journalctl --user -u vocalinux-suspend-guard -b --no-pager
+```
+
+Séquence attendue :
+
+```text
+System preparing to suspend
+VocaLinux stopped before suspend
+System resumed from suspend
+VocaLinux restarted after resume (attempt 1)
+```
+
+Si le redémarrage échoue, le garde réessaie trois fois, à cinq secondes d’intervalle, puis consigne une erreur. On peut alors relancer manuellement :
+
+```bash
+systemctl --user restart app-vocalinux@autostart.service
+```
+
+### Limites
+
+- Si l’application était **déjà figée avant la veille**, l’arrêt peut échouer : un processus bloqué dans le noyau ignore `SIGKILL`. Dans ce cas, redémarrer la machine.
+- Ce garde contourne le symptôme ; il ne corrige pas le rechargement du modèle côté application. Un correctif amont reste souhaitable.
+- Réduire la pression sur la VRAM diminue le risque initial : `ollama stop <modèle>` libère immédiatement la mémoire GPU.
+- La configuration des deux services `app-vocalinux@autostart.service` et `vocalinux-suspend-guard.service` est liée à cette session utilisateur ; si le nom du service généré changeait (changement de gestionnaire d’autostart), adapter `SERVICE` dans le script.
+
+## 9. Inventaire des fichiers
 
 ```text
 ~/.config/vocalinux/
-├── README.md
+├── FIX_VOCALINUX.md
 ├── config.json
 ├── launch-cuda.sh
 ├── open-settings.py
+├── suspend-guard.py
 ├── vocalinux.desktop
 ├── vocalinux-autostart.desktop
 ├── vocalinux-autostart.original.desktop
 ├── vocalinux-settings.desktop
+├── vocalinux-suspend-guard.service
 └── venv-cuda/
 
 ~/.local/share/applications/
@@ -479,8 +718,11 @@ Le redémarrage complet de la session et une mesure de performances de transcrip
 
 ~/.config/autostart/
 └── vocalinux.desktop
+
+~/.config/systemd/user/
+└── vocalinux-suspend-guard.service
 ```
 
 Les fichiers `.desktop` du dossier de configuration servent de copies de référence. Le menu et le démarrage de session utilisent les copies installées dans les dossiers correspondants : après une modification, recopier le fichier concerné.
 
-**En résumé :** le paquet système fournit l’application, l’environnement virtuel fournit le moteur CUDA, le lanceur configure automatiquement les chemins et le raccourci « Paramètres VocaLinux » contourne le menu de notification problématique. La touche Copilot déclenche la dictée en maintien, sans overlay.
+**En résumé :** le paquet système fournit l’application, l’environnement virtuel fournit le moteur CUDA, le lanceur configure automatiquement les chemins, le raccourci « Paramètres VocaLinux » contourne le menu de notification problématique, et le garde de veille arrête puis relance l’application pour éviter le gel au réveil. La touche Copilot déclenche la dictée en maintien, sans overlay.
